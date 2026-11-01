@@ -1,10 +1,75 @@
 
-// code concerning made lines
-// requires kernal.asm
+//==================================================================
+// LINES.ASM - made-line detection, flash, removal and the LINES counter
+// KickAssembler v5.25 / Commodore 64 (6502)         (Tetris C64, original (c) WdW; see main.asm)
+//
+// Like blocks.asm, this works directly on screen RAM: the well is columns 12-21
+// (10 wide) x rows 0-19, and a cell is empty only if it holds $20. After a piece
+// lands, CheckLines looks for rows with no $20 in them and copies them into a buffer.
+// For flashTime frames FlashLines then hides/shows those rows from the buffer, and
+// when the flash is over RemoveLines deletes the rows by shifting everything above
+// them down one row. There is no separate board array to keep in sync.
+//
+// Imported by: main.asm (not assemblable on its own)
+// Depends on: kernal.asm (PLOT, PRINT = CHROUT), blocks.asm (SetScreenPointer,
+//             DownOneRow, screenPointer $fb/$fc, screenPointer2 $fd/$fe)
+// Called from: play.asm   (DoLogic -> CheckLines; UpdatePlayMode -> UpdateLineFlash ->
+//              FlashLines, then AddLinesTotal, PrintTotalLinesMade, RemoveLines)
+//              Mode(s): MODE_PLAY.  scores.asm and play.asm also read linesMade.
+//
+// FLOW  1. DoLogic: piece landed -> CheckLines. linesMade = 0: NewBlock at once.
+//       2. linesMade > 0: totalFlashDelay = flashTime. UpdatePlayMode now calls
+//          UpdateLineFlash every frame (linesMade != 0 doubles as the "flashing"
+//          state) and ignores input and gravity.
+//       3. FlashLines runs once per frame: totalFlashDelay counts down 60..0; every
+//          flashDelay (10) frames it toggles the rows between hidden and shown, so
+//          they flash 3 times (6 toggles, ends shown).
+//       4. At totalFlashDelay = 0: count lines, score, RemoveLines, linesMade = 0,
+//          level check, NewBlock (all in play.asm).
+//
+// ROUTINES
+//   ResetLinesMade        linesTotal = 0 (new game)
+//   AddLinesTotal         linesTotal += linesMade, BCD (sed window)
+//   PrintTotalLinesMade   print the 3-digit total at row 12, col 26
+//   CheckLines            find full rows (max 4), fill linesMade, lineRowNumbers, madeLinesData
+//   FlashLines            per-frame flash step (see FLOW)
+//   RemoveLines           delete every made row, top to bottom
+//   SetLinePointers       helper: screenPointer = row Y, screenPointer2 = row Y-1
+//   MoveLineData          helper: shift all rows above a made row down by one
+//
+// DATA / STATE   linesMade (0-4), linesTotal (2-byte BCD, LSB first, max 999 shown),
+//   lineRowNumbers[4] (row 0-19 of each made line, ascending), madeLinesData[40]
+//   (the 10 chars of each made line, in the same order), currentRow, currentLineIndex,
+//   currentFlashDelay, lineFlashFlag, totalFlashDelay, rowsToCheck (unused).
+// MEMORY / ZERO PAGE  Screen RAM $0400 + row*40 + 12..21 read and written through
+//   (screenPointer),y and (screenPointer2),y. $fb-$fe are shared with the SID player;
+//   irq1 saves them, so these routines may be interrupted safely. No colour RAM access:
+//   colours follow the tile chars via ColourWell, which runs every frame.
+// INVARIANTS
+//   - lineRowNumbers is filled in ascending row order. RemoveLines depends on it:
+//     removing the upper line first does not move the rows below it, so the later
+//     row numbers stay valid. Do not change the scan direction without fixing that.
+//   - The 4-line cap: CheckLines stops at 4 because lineRowNumbers (4 bytes) and
+//     madeLinesData (40 bytes) cannot hold more (and one piece cannot complete more
+//     than 4 rows anyway).
+//   - RemoveLines must not be called for row 0 (would run off the top, see MoveLineData);
+//     NewBlock ends the game before a piece can sit there.
+// TIMING (NTSC, estimate)  CheckLines about 3,500 cycles (20 rows, early out at the first
+//   $20 of a row). FlashLines about 200-500 cycles on a toggle frame, about 15 otherwise.
+//   RemoveLines about 430 cycles per row moved (a line on row 19 is about 8,000 cycles;
+//   4 low lines about 25,000+), so it can span into a second frame; the main loop copes.
+//==================================================================
 
+// flash timing, in frames. The mainloop gives FlashLines one call per frame.
+// flashDelay: frames between two toggles (hide, show, ...). flashTime: 6 x flashDelay = 60
+// frames in total = 3 hide/show cycles; CheckLines loads it into totalFlashDelay.
 			.const flashDelay = 10 				// delay in frames.
 			.const flashTime = flashDelay * 6 	// how long to flash. 3 times.
 
+//------------------------------------------------------------------
+// ResetLinesMade - clear the LINES total (2 bytes). Called by StartPlayMode.
+//   Clobbers: A, flags. (Does not clear linesMade; the caller does.)
+//------------------------------------------------------------------
 ResetLinesMade:
 			lda #$00
 			sta linesTotal
@@ -12,7 +77,12 @@ ResetLinesMade:
 			rts
 
 
-// adds the linesMade value to the total lines made value on the screen.
+//------------------------------------------------------------------
+// AddLinesTotal - linesTotal += linesMade, in BCD. Called once per flash, before RemoveLines.
+//   In:  linesMade (1-4, itself a valid BCD digit)   Out: linesTotal (LSB first)
+//   Clobbers: A, flags. Notes: decimal mode is on only between sed and cld, with no
+//   calls inside it (the IRQ also does cld first).
+//------------------------------------------------------------------
 AddLinesTotal:
 			sed 					// set decimal mode
 			clc 					// clear the carry bit
@@ -26,7 +96,14 @@ AddLinesTotal:
 			rts
 
 
-//this updates the LINES value on screen
+//------------------------------------------------------------------
+// PrintTotalLinesMade - print linesTotal as 3 digits at screen row 12, column 26
+//   Clobbers: A, X, Y, flags.  Notes: PLOT with carry clear SETS the KERNAL cursor
+//   (X = row, Y = column); PRINT is CHROUT, which also colours the cell from the KERNAL
+//   text colour. Digits are '0'+n = $30+n (PETSCII and screen code agree for 0-9).
+//   linesTotal+1 holds only the hundreds digit (low nibble); linesTotal holds tens (high
+//   nibble) and ones (low nibble).
+//------------------------------------------------------------------
 PrintTotalLinesMade:
 
 			clc 					// position cursor
@@ -63,8 +140,19 @@ PrintTotalLinesMade:
 
 
 
-// this function will check for lines made.
-// it is called before a new block is created.
+//------------------------------------------------------------------
+// CheckLines - find the complete rows in the well
+//   In:  the well in screen RAM (the piece that just landed is already printed there)
+//   Out: linesMade = number of full rows (0-4); lineRowNumbers[i] = row of the i-th line
+//        (ascending); madeLinesData = their chars, 10 per line, back to back;
+//        totalFlashDelay = flashTime if linesMade > 0, else untouched.
+//   Clobbers: A, X, Y, flags, screenPointer, currentRow.
+//   Notes: called by DoLogic when DropBlock returns 2, "before a new block is created".
+//          Scans rows 0 to 19 top to bottom, columns 12-21. A row is full if none of its
+//          10 cells is $20. X is the buffer index into madeLinesData and keeps running
+//          across rows (it is only reset at the start). Stops early after the 4th line
+//          (the 4-line cap) without scanning the remaining rows.
+//------------------------------------------------------------------
 
 CheckLines:
 			lda #$00
@@ -126,7 +214,19 @@ readDone:
 			rts
 
 
-// this function will flash the made lines
+//------------------------------------------------------------------
+// FlashLines - one frame of the line-clear flash. Called every frame by UpdateLineFlash.
+//   In:  totalFlashDelay (frames left), currentFlashDelay (frames to the next toggle),
+//        lineFlashFlag (0 = lines shown, 1 = hidden), linesMade, lineRowNumbers, madeLinesData
+//   Out: totalFlashDelay-1; every flashDelay-th call also toggles the rows on screen
+//   Clobbers: A, X, Y, flags, screenPointer, currentLineIndex.
+//   Notes: the caller treats totalFlashDelay = 0 as "flash finished". The sixth toggle
+//          lands exactly on that frame and leaves the rows shown (flag back to 0), and
+//          currentFlashDelay is reloaded with flashDelay at every toggle, so the next
+//          flash starts clean. Hide writes $20 over the 10 cells; show restores them from
+//          madeLinesData (X, the buffer index, is parked on the stack while
+//          SetScreenPointer, which needs X for the column, runs).
+//------------------------------------------------------------------
 
 FlashLines:
 			dec totalFlashDelay		// update total flash time counter.
@@ -194,7 +294,14 @@ exitFlashLines:
 			rts
 
 
-//removes made lines from the playfield
+//------------------------------------------------------------------
+// RemoveLines - delete all made rows from the well, one line at a time, ascending
+//   In:  linesMade, lineRowNumbers (ascending)   Out: well closed up, empty rows at the top
+//   Clobbers: A, X, Y, flags, screenPointer(2), currentLineIndex.
+//   Notes: for each made row R it copies row R-1 into R, R-2 into R-1, ... row 0 into row 1,
+//          then clears row 0 (MoveLineData). Going top-down is what keeps the remaining
+//          row numbers valid: the rows below R do not move.
+//------------------------------------------------------------------
 RemoveLines:
 			lda #$00 				// reset the index to the line
 			sta currentLineIndex 	// we are modifying
@@ -216,9 +323,11 @@ setPointers:
 			rts
 
 
-// this sets the screen memory pointers to the made line
-// and the line above it so data can be moved.
-// set .Y to the row to point to before calling this routine.
+//------------------------------------------------------------------
+// SetLinePointers - point the two screen pointers at a row and the row above it
+//   In:  Y = row R (1-19)   Out: screenPointer2 = (col 12, row R-1), screenPointer = (col 12, row R)
+//   Clobbers: A, X (set to 12), Y, flags.
+//------------------------------------------------------------------
 
 SetLinePointers:
 			ldx #12 					// set horizontal position
@@ -235,8 +344,15 @@ SetLinePointers:
 			rts
 
 
-// this routine will move data down until the top of the screen ...
-// has been reached. a clear line is added at the top.
+//------------------------------------------------------------------
+// MoveLineData - shift the rows above made line currentLineIndex down by one, clear row 0
+//   In:  currentLineIndex, lineRowNumbers, pointers set by SetLinePointers for that row
+//   Clobbers: A, X, Y, flags, screenPointer(2).
+//   Notes: X is the row being filled: copy 10 chars from the row above, dex, and stop when
+//          X hits 0 (row 0 is the source of the last copy, never a destination). The row
+//          number is parked on the stack because SetLinePointers clobbers X. Row 0 is
+//          finally filled with spaces. R = 0 would make the first dex wrap: never called so.
+//------------------------------------------------------------------
 
 MoveLineData:
 			// get value of starting row
@@ -291,15 +407,16 @@ MoveLineData:
 
 
 // ---------------------------------------------------------
+// variables (all RAM, initial values are at assembly time)
 
 rowsToCheck:
-			.byte 0 				// amount of rows left to check for lines. this is set to 20 when starting.
+			.byte 0 				// UNUSED: no code reads or writes this (CheckLines counts rows in currentRow up to 20)
 
 linesMade:
 			.byte 0 				// amount of lines made after dropping a block
 
 linesTotal:
-			.byte 0,0 				// total of lines made in this game so far, LSB first
+			.byte 0,0 				// total of lines made in this game so far, 2-byte BCD, LSB first (see PrintTotalLinesMade)
 
 currentRow:
 			.byte 0 				// we're currently at this row
@@ -308,16 +425,16 @@ currentLineIndex:
 			.byte 0 				// index to the line we're currenly showing or hinding.
 
 currentFlashDelay:
-			.byte flashDelay 		// delay between flashing the lines, set to its default const value
+			.byte flashDelay 		// frames left until the next hide/show toggle; reloaded with flashDelay at each toggle
 
 lineFlashFlag:
-			.byte 0 				// flag to indicate line hide or show.
+			.byte 0 				// 0 = lines are shown, 1 = lines are hidden; toggled by FlashLines
 
-totalFlashDelay: 					// flashing takes this amount of time. we flash 3 times.
+totalFlashDelay: 					// frames of flashing left; CheckLines loads flashTime (60), 0 = done. we flash 3 times.
 			.byte 0
 
 lineRowNumbers:
-			.fill 4,0 				// row numbers of made lines. 4 bytes.
+			.fill 4,0 				// row numbers (0-19) of made lines, ascending. 4 bytes = the 4-line cap.
 
 madeLinesData:
-			.fill 40,0 				// memory reservation to save line data. max 4 lines of 10 chars wide
+			.fill 40,0 				// memory reservation to save line data. max 4 lines of 10 chars wide, in lineRowNumbers order

@@ -1,13 +1,95 @@
 
 
-// code concerning blocks
+//==================================================================
+// BLOCKS.ASM - tetromino data, print/erase/collision, move, rotate, drop
+// KickAssembler v5.25 / Commodore 64 (6502)         (Tetris C64, original (c) WdW; see main.asm)
+//
+// Everything that moves the falling piece lives here. The screen IS the
+// playfield: there is no board array. A piece is drawn by writing its tile
+// chars into screen RAM ($0400 + row*40 + col) and erased by writing $20
+// (SP) back. Collision is "is the screen cell under a piece cell != $20",
+// so walls (cols 11 and 22), the floor (row 20) and locked cells all count
+// as "occupied" without any extra bookkeeping. lines.asm works the same way.
+//
+// Imported by: main.asm (not assemblable on its own)
+// Depends on: tiles.asm (SP, T0..T6; must be imported BEFORE this file because
+//             KickAssembler consts must be defined before use), random.asm
+//             (GetRandom), scores.asm (AddScore, PrintScore, addition).
+//             blocks.asm itself defines screenPointer/screenPointer2, so it
+//             must come before multicolor/screens/lines.
+// Called from: play.asm (NewBlock, DropBlock, BlockLeft/Right/Down/RotateCW/CCW),
+//              lines.asm, screens.asm and multicolor.asm (SetScreenPointer,
+//              DownOneRow)                               Mode(s): MODE_PLAY
+//
+// PIECE ENCODING
+//   7 pieces, id 0-6 in the order L, T, J, S, Z, I, O. Each piece has 1, 2
+//   or 4 rotation frames, 19 frames in all (4+4+4+2+2+2+1). A frame is 16
+//   bytes = a 4x4 grid, row by row (row 0 first), each cell SP ($20) for
+//   empty or the piece's tile char: T0..T6 = TILE0+id = chars 232-238
+//   (multicolor tiles, see tiles.asm / multicolor.asm). Because the char on
+//   screen says which piece a cell belongs to, the colour of a locked cell
+//   is recovered from the char alone (colourTable[char] -> colour RAM).
+//   Frame numbers run 0-18 across all pieces; blockFrameStart/End[id] give
+//   the first and last frame of piece id: 0-3, 4-7, 8-11, 12-13, 14-15,
+//   16-17, 18. frameArrayLo/Hi[frame] point at the 16 bytes of that frame.
+//   Rotation just steps currentFrame inside firstFrame..lastFrame (wrapping).
+//   A frame's 4x4 box may overhang a wall as long as the overhanging cells
+//   are SP, because SP cells are neither printed nor checked.
+//
+// ROUTINES
+//   SetScreenPointer  screenPointer = $0400 + Y*40 + X  (in: X col, Y row)
+//   DownOneRow        screenPointer += 40
+//   UpOneRow          screenPointer -= 40   (currently unused)
+//   PrintBlock        draw current piece at blockX/Y (only non-SP cells)
+//   CheckBlockSpace   does the piece fit?  Z=1 / A=0 fits, Z=0 / A=1 blocked
+//   EraseBlock        remove the piece (writes SP over its non-SP cells)
+//   SelectBlock       A = piece id -> currentBlockID, currentFrame, first/lastFrame
+//   AnimateBlock      A=0 next frame (CW), A=1 previous frame (CCW), wrapping
+//   DropBlock         gravity tick; A = 0 nothing, 1 fell a row, 2 landed
+//   NewBlock          promote nextBlockID to the player piece, draw a new
+//                     preview; A = 0 fits, 1 does not (game over)
+//   BlockLeft/Right/Down, BlockRotateCW/CCW   player actions (erase, try, revert, print)
+//
+// DATA / STATE   blockXposition/blockYposition (screen col/row of the 4x4
+//   box's top-left cell; the player piece spawns at col 15, row 0),
+//   currentBlockID, nextBlockID (0-6), currentFrame, firstFrame, lastFrame
+//   (0-18), fallDelay (frames per row for this level), fallDelayTimer
+//   (counts down to the next drop).
+// MEMORY / ZERO PAGE
+//   Screen RAM $0400-$07e7 (well = cols 12-21, rows 0-19; next-piece preview
+//   box at col 25, row 15). Zero page $fb/$fc = screenPointer and $fd/$fe =
+//   screenPointer2 (lines.asm MoveLineData and multicolor.asm use the
+//   second one). The SID player also uses $fb-$fe, so irq1 in sound.asm saves
+//   and restores them around music.play; do not add other users of $fb-$fe.
+// INVARIANTS
+//   - $20 = empty, anything else = occupied. The well must never hold a
+//     stray non-$20 char.
+//   - EraseBlock must run before the position or frame changes, and before
+//     CheckBlockSpace, or the piece would collide with its own old cells.
+//   - Print/Check/Erase patch their own lda operand (self-modifying code),
+//     so they are not re-entrant and must run from RAM (they do: $5000+).
+//   - Callers rely on the Z flag set by the last lda in CheckBlockSpace.
+// TIMING (NTSC, estimate)  PrintBlock/EraseBlock/CheckBlockSpace about 600-
+//   800 cycles each (16 cells at ~30 cycles + three DownOneRow + one
+//   SetScreenPointer, which costs ~12 cycles per row of Y). A player action
+//   is erase + check + print, so about 2000 cycles: well inside a frame.
+//==================================================================
 
+// zero page pointers into screen RAM (see the header: $fb-$fe are shared with the SID player,
+// irq1 saves/restores them). screenPointer = $fb/$fc is the "current cell" pointer used with
+// (screenPointer),y; screenPointer2 = $fd/$fe is the second pointer (line moves, colour RAM copy).
 .const screenPointer = $fb		// zero page pointer to a screen memory position
 .const screenPointer2 = $fd 	// 2nd pointer to move data
 
 
-// sets screen memory pointer to x and y column
-// set X and Y register before calling this routine.
+//------------------------------------------------------------------
+// SetScreenPointer - screenPointer = $0400 + Y*40 + X
+//   In:  X = column (0-39), Y = row (0-24)   Out: screenPointer ($fb/$fc) set
+//   Clobbers: A, Y (ends 0, or not touched when Y was 0), flags. X is preserved.
+//   Notes: multiplies by repeated addition (40 per row, ~12 cycles per row of Y);
+//          the carry out of each add bumps the high byte. Screen base $0400 is hard coded.
+//          Used by every file that addresses the well.
+//------------------------------------------------------------------
 SetScreenPointer:
 			stx screenPointer		// set low byte. use x immediately...
 
@@ -30,8 +112,10 @@ SetScreenPointer:
 			rts
 
 
-// this subroutine adjusts the screenPointer pointer so it
-// points to the row exactly below it.
+//------------------------------------------------------------------
+// DownOneRow - screenPointer += 40 (one screen row down)
+//   In/Out: screenPointer ($fb/$fc)   Clobbers: A, flags
+//------------------------------------------------------------------
 DownOneRow:
 			lda screenPointer 		// add 40 to the screen memory pointer
 			clc
@@ -43,8 +127,10 @@ DownOneRow:
 			rts
 
 
-// this subroutine adjusts the screenPointer pointer so it
-// points to the row exactly above it.
+//------------------------------------------------------------------
+// UpOneRow - screenPointer -= 40 (one screen row up). Currently unused by any file.
+//   In/Out: screenPointer ($fb/$fc)   Clobbers: A, flags
+//------------------------------------------------------------------
 UpOneRow:
 			lda screenPointer 		// dec 40 from the screen memory pointer
 			sec
@@ -56,9 +142,17 @@ UpOneRow:
 			rts
 
 
-// prints a block on the screen
-// x and y position but be set for the use of SetScreenPosition ...
-// and SelectBlock must have been called before calling this subroutine
+//------------------------------------------------------------------
+// PrintBlock - draw the current piece into screen RAM at (blockXposition, blockYposition)
+//   In:  blockXposition/blockYposition, currentFrame (set by SelectBlock/AnimateBlock)
+//   Out: -   Clobbers: A, X, Y, flags, screenPointer
+//   Notes: SELF-MODIFYING: the operand of "lda $1010,x" at printLoop (printLoop+1 lo,
+//          printLoop+2 hi) is patched with the frame's address from frameArrayLo/Hi, so
+//          $1010 is only a placeholder. X walks the 16 frame bytes, Y the column 0-3;
+//          after 4 columns DownOneRow moves to the next row. SP cells are skipped, so the
+//          4x4 box never overwrites walls or locked cells that it overlaps. The rts in
+//          the middle of the loop is the exit after the 16th cell.
+//------------------------------------------------------------------
 
 PrintBlock:
 			ldx blockXposition 		// print to the correct place on screen
@@ -99,9 +193,18 @@ printLoop:
 			jmp printLoop 			// do the next row
 
 
-// Checks if there is space for a block to be printed.
-// Set the position registers before calling this routine.
-// A register is set according to outcome: 0 = no problem, 1 = no space
+//------------------------------------------------------------------
+// CheckBlockSpace - test whether the current piece fits at its current position/frame
+//   In:  blockXposition/blockYposition, currentFrame
+//   Out: A = 0 and Z=1: fits.  A = 1 and Z=0: blocked (some non-SP piece cell lies on a
+//        screen cell that is not $20: wall, floor or locked block).
+//   Clobbers: X, Y, screenPointer. Nothing is drawn.
+//   Notes: SELF-MODIFYING like PrintBlock: the lda operand at spaceLoop+1/+2 is patched.
+//          The Z-FLAG RETURN CONVENTION: the final instruction before each rts is
+//          "lda #imm", so callers branch straight after the jsr with beq (fits) or bne
+//          (blocked) and need no cmp. Always call it with the piece erased (EraseBlock),
+//          otherwise the piece collides with itself.
+//------------------------------------------------------------------
 
 CheckBlockSpace:
 			ldx blockXposition
@@ -148,8 +251,14 @@ spaceLoop:
 			jmp spaceLoop
 
 
-// erases a block on the screen
-// same as PrintBlock but outputting spaces
+//------------------------------------------------------------------
+// EraseBlock - remove the current piece from the screen (same walk as PrintBlock)
+//   In:  blockXposition/blockYposition, currentFrame   Out: -
+//   Clobbers: A, X, Y, flags, screenPointer
+//   Notes: SELF-MODIFYING: the operand at eraseLoop+1/+2 is patched. Only the piece's own
+//          non-SP cells are overwritten with $20, so locked cells under empty parts of the
+//          4x4 box survive. Also used to wipe the next-piece preview in NewBlock.
+//------------------------------------------------------------------
 EraseBlock:
 			ldx blockXposition
 			ldy blockYposition
@@ -190,8 +299,12 @@ eraseLoop:
 			jmp eraseLoop 			// do the next row
 
 
-// this subroutine will select a block.
-// set .A register with block id before calling this subroutine
+//------------------------------------------------------------------
+// SelectBlock - make piece A the current one
+//   In:  A = piece id 0-6 (0 L, 1 T, 2 J, 3 S, 4 Z, 5 I, 6 O)
+//   Out: currentBlockID, currentFrame = firstFrame = blockFrameStart[id], lastFrame = blockFrameEnd[id]
+//   Clobbers: X, flags (A is changed). Does not draw anything.
+//------------------------------------------------------------------
 SelectBlock:
 			sta currentBlockID 		// store the block id
 			tax
@@ -203,11 +316,15 @@ SelectBlock:
 			rts
 
 
-// this subroutine will advance the block animation forward or backwards...
-// depending on the value of the A register. Set that before calling this subroutine.
-// 0 = forward, clockwise
-// 1 = backward, counter clockwise
-// Also, SelectBlock must have been called so the animation settings are correct.
+//------------------------------------------------------------------
+// AnimateBlock - step the rotation frame, wrapping inside firstFrame..lastFrame
+//   In:  A = 0 forward (clockwise by the author's naming: frame+1)
+//            1 backward (counter clockwise: frame-1)     SelectBlock must have run first.
+//   Out: currentFrame   Clobbers: A, flags
+//   Notes: it only changes the frame number; the caller redraws. A one-frame piece (O)
+//          wraps onto itself, so rotating it is a harmless no-op. Because the two directions
+//          are exact inverses, calling it with the other value REVERTS a rotation.
+//------------------------------------------------------------------
 
 AnimateBlock:
 			cmp #1 					// see if we need to move the animation
@@ -234,10 +351,16 @@ doBackward:
 			rts 					// done!
 
 
-// this subroutine updates the block fall timer...
-// and drops the block a row when needed.
-// A register holds: 0: nothing happened ...
-// 1: block fell, 2:block fell, new block needed.
+//------------------------------------------------------------------
+// DropBlock - gravity: count down fallDelayTimer and drop the piece one row when it hits 0
+//   In:  fallDelay (reload value), fallDelayTimer   Out: A = 0 nothing happened (timer still running)
+//        A = 1 the piece fell one row,  A = 2 it could not fall: it has landed, the caller
+//        must run CheckLines and then NewBlock.   Clobbers: X, Y, flags, screenPointer. blockYposition
+//        ends one row lower on A=1 and unchanged on A=2
+//   Notes: erase, blockY+1, check, then print at the new row (A=1) or step back and print
+//          where it was (A=2). BlockDown sets fallDelayTimer=1 on a blocked soft drop so the
+//          very next call lands the piece without waiting out the delay.
+//------------------------------------------------------------------
 DropBlock:
 			dec fallDelayTimer 	// update the delay timer
 			beq !skip+ 			// drop the block if 0 is reached
@@ -263,11 +386,18 @@ DropBlock:
 			rts
 
 
-// selects a new random block
-// it will take the id from the nextBlockID address.
-// the next block will be again determined, and printed on the screen
-
-// register A holds: 0 if all went well, 1 if new block overlaps screen data (game over!)
+//------------------------------------------------------------------
+// NewBlock - turn the queued piece into the player piece and queue/draw the next one
+//   In:  nextBlockID = the piece already shown in the preview box (col 25, row 15)
+//   Out: A = 0 the new piece fits at col 15, row 0 and is drawn;
+//        A = 1 it does not fit (stack reached the top: game over). It is still drawn.
+//   Clobbers: A, X, Y, flags, screenPointer, current* and block position variables
+//   Notes: order matters: the old preview is erased using the OLD nextBlockID's frames
+//          (SelectBlock+EraseBlock at 25,15), then GetRandom picks the new nextBlockID and
+//          the new preview is drawn; only then is the saved id (kept on the stack) made the
+//          player piece. fallDelayTimer is reloaded so the new piece gets a full delay.
+//   Callers: StartPlayMode, DoLogic, UpdateLineFlash (all test the result with beq/bne).
+//------------------------------------------------------------------
 NewBlock:
 	// reset the block fall delay
 	lda fallDelay
@@ -294,6 +424,8 @@ NewBlock:
 	// and print it on the bottomright of the screen
 	jsr GetRandom
 	sta nextBlockID 		// save next block id
+	// (this call is redundant: X/Y are garbage after GetRandom and PrintBlock sets the
+	// pointer itself from blockXposition/blockYposition. Harmless, kept as is.)
 	jsr SetScreenPointer 	// restore screenpointer to 25,15
 							// as set previously
 	lda nextBlockID
@@ -323,7 +455,19 @@ NewBlock:
 	rts
 
 
-// -------------------------------------------------
+// ---------------------------------------------------------------------------------------------
+// PLAYER ACTIONS. All five share one pattern ("try it and revert"):
+//   1. EraseBlock       (so the piece does not collide with itself)
+//   2. change position or frame (blockX/Y, or AnimateBlock)
+//   3. CheckBlockSpace  (Z=1 fits)
+//   4. if it does not fit, undo step 2 (opposite move, or AnimateBlock the other way)
+//   5. PrintBlock       (draws the new or the restored state)
+// So a refused move or rotation leaves the piece exactly where it was. In: nothing.
+// Out: nothing (BlockDown has two exits). Clobbers: A, X, Y, flags, screenPointer.
+// There is no wall kick: a rotation that does not fit simply fails.
+// ---------------------------------------------------------------------------------------------
+
+// BlockLeft - move the piece one column left if it fits
 
 BlockLeft:
 	jsr EraseBlock 			// remove block on this position
@@ -335,6 +479,7 @@ BlockLeft:
 	jsr PrintBlock
 	rts
 
+// BlockRight - move the piece one column right if it fits
 BlockRight:
 	jsr EraseBlock
 	inc blockXposition
@@ -346,7 +491,10 @@ BlockRight:
 	rts
 
 
-//player forces block down
+// BlockDown - player soft drop: one row down if it fits.
+//   fits:      piece moves, and 1 point is added to the score (AddScore with addition = +1,
+//              BCD, most significant byte first) and PrintScore refreshes it.
+//   blocked:   piece stays; fallDelayTimer = 1 so the next DropBlock call lands it at once.
 BlockDown:
 	jsr EraseBlock
 	inc blockYposition
@@ -373,6 +521,7 @@ BlockDown:
 	jsr PrintScore
 	rts
 
+// BlockRotateCCW - rotate counter clockwise (frame-1); if it does not fit, rotate back (frame+1)
 BlockRotateCCW:
 	jsr EraseBlock 			// remove block on this position
 	lda #$01 				// yes. 1 means counter clock wise
@@ -385,6 +534,7 @@ BlockRotateCCW:
 	jsr PrintBlock
 	rts
 
+// BlockRotateCW - rotate clockwise (frame+1); if it does not fit, rotate back (frame-1)
 BlockRotateCW:
 	jsr EraseBlock
 	lda #$00
@@ -400,6 +550,8 @@ BlockRotateCW:
 // ---------------------------------------------------------------------------------------------
 
 // registers to store information in
+// (all one byte; screen coordinates are of the 4x4 box's top-left cell, which may itself be an
+//  empty cell. currentFrame/firstFrame/lastFrame are frame numbers 0-18, ids are 0-6.)
 
 blockXposition:
 	.byte 0 				// current player block x position
@@ -425,8 +577,9 @@ fallDelayTimer:
 
 // ---------------------------------------------------------------------------------------------
 
-// arrays of block start and end animation frames.
-// example: block 0 animation starts at frame 0 and ends at frame 3
+// arrays of block start and end animation frames, indexed by piece id 0-6 (L,T,J,S,Z,I,O).
+// example: block 0 animation starts at frame 0 and ends at frame 3. Start/end = 0-3, 4-7,
+// 8-11, 12-13, 14-15, 16-17, 18-18: 4,4,4,2,2,2,1 frames = 19 frames.
 
 //                0 1  2  3  4  5  6
 blockFrameStart:
@@ -436,6 +589,7 @@ blockFrameEnd:
 	.byte 3,7,11,13,15,17,18
 
 // these lo and hi byte pointers refer to the block data adress values
+// (indexed by frame number 0-18, as copied into the patched lda operand by Print/Check/Erase)
 
 frameArrayLo:
 	.byte <frame00, <frame01, <frame02, <frame03 		// block 0
@@ -455,117 +609,116 @@ frameArrayHi:
 	.byte >frame16, >frame17					 		// block 5
 	.byte >frame18								 		// block 6
 
-// block0, 4 frames
+// block frames. each cell is SP (empty) or the tile of the piece (TILE0+id),
+// so the character on screen says which colour the cell has (see ColourWell in multicolor.asm).
+// 19 frames x 16 bytes, 4 rows of 4 cells, row 0 at the top. The first frame of a piece is
+// its spawn orientation.
+
+// block0 = L (T0), 4 frame(s)
 frame00:
-	.text " II "
-	.text "  I "
-	.text "  I "
-	.text "    "
+	.byte SP,T0,T0,SP
+	.byte SP,SP,T0,SP
+	.byte SP,SP,T0,SP
+	.byte SP,SP,SP,SP
 frame01:
-	.text "   I"
-	.text " III"
-	.text "    "
-	.text "    "
+	.byte SP,SP,SP,T0
+	.byte SP,T0,T0,T0
+	.byte SP,SP,SP,SP
+	.byte SP,SP,SP,SP
 frame02:
-	.text " I  "
-	.text " I  "
-	.text " II "
-	.text "    "
+	.byte SP,T0,SP,SP
+	.byte SP,T0,SP,SP
+	.byte SP,T0,T0,SP
+	.byte SP,SP,SP,SP
 frame03:
-	.text "    "
-	.text " III"
-	.text " I  "
-	.text "    "
+	.byte SP,SP,SP,SP
+	.byte SP,T0,T0,T0
+	.byte SP,T0,SP,SP
+	.byte SP,SP,SP,SP
 
-// block1, 4 frames
+// block1 = T (T1), 4 frame(s)
 frame04:
-	.text "  G "
-	.text " GG "
-	.text "  G "
-	.text "    "
+	.byte SP,SP,T1,SP
+	.byte SP,T1,T1,SP
+	.byte SP,SP,T1,SP
+	.byte SP,SP,SP,SP
 frame05:
-	.text "  G "
-	.text " GGG"
-	.text "    "
-	.text "    "
+	.byte SP,SP,T1,SP
+	.byte SP,T1,T1,T1
+	.byte SP,SP,SP,SP
+	.byte SP,SP,SP,SP
 frame06:
-	.text "  G "
-	.text "  GG"
-	.text "  G "
-	.text "    "
+	.byte SP,SP,T1,SP
+	.byte SP,SP,T1,T1
+	.byte SP,SP,T1,SP
+	.byte SP,SP,SP,SP
 frame07:
-	.text "    "
-	.text " GGG"
-	.text "  G "
-	.text "    "
+	.byte SP,SP,SP,SP
+	.byte SP,T1,T1,T1
+	.byte SP,SP,T1,SP
+	.byte SP,SP,SP,SP
 
-// block2, 4 frames
+// block2 = J (T2), 4 frame(s)
 frame08:
-	.text " HH "
-	.text " H  "
-	.text " H  "
-	.text "    "
+	.byte SP,T2,T2,SP
+	.byte SP,T2,SP,SP
+	.byte SP,T2,SP,SP
+	.byte SP,SP,SP,SP
 frame09:
-	.text "    "
-	.text "HHH "
-	.text "  H "
-	.text "    "
+	.byte SP,SP,SP,SP
+	.byte T2,T2,T2,SP
+	.byte SP,SP,T2,SP
+	.byte SP,SP,SP,SP
 frame10:
-	.text " H  "
-	.text " H  "
-	.text "HH  "
-	.text "    "
+	.byte SP,T2,SP,SP
+	.byte SP,T2,SP,SP
+	.byte T2,T2,SP,SP
+	.byte SP,SP,SP,SP
 frame11:
-	.text "H   "
-	.text "HHH "
-	.text "    "
-	.text "    "
+	.byte T2,SP,SP,SP
+	.byte T2,T2,T2,SP
+	.byte SP,SP,SP,SP
+	.byte SP,SP,SP,SP
 
-// block3, 2 frames
+// block3 = S (T3), 2 frame(s)
 frame12:
-	.text " X  "
-	.text " XX "
-	.text "  X "
-	.text "    "
+	.byte SP,T3,SP,SP
+	.byte SP,T3,T3,SP
+	.byte SP,SP,T3,SP
+	.byte SP,SP,SP,SP
 frame13:
-	.text " XX "
-	.text "XX  "
-	.text "    "
-	.text "    "
+	.byte SP,T3,T3,SP
+	.byte T3,T3,SP,SP
+	.byte SP,SP,SP,SP
+	.byte SP,SP,SP,SP
 
-// block4, 2 frames
+// block4 = Z (T4), 2 frame(s)
 frame14:
-	.text "  H "
-	.text " HH "
-	.text " H  "
-	.text "    "
+	.byte SP,SP,T4,SP
+	.byte SP,T4,T4,SP
+	.byte SP,T4,SP,SP
+	.byte SP,SP,SP,SP
 frame15:
-	.text "HH  "
-	.text " HH "
-	.text "    "
-	.text "    "
+	.byte T4,T4,SP,SP
+	.byte SP,T4,T4,SP
+	.byte SP,SP,SP,SP
+	.byte SP,SP,SP,SP
 
-//block5, 2 frames
+// block5 = I (T5), 2 frame(s): vertical, horizontal
 frame16:
-	.byte 32,92,32,32
-	.byte 32,93,32,32
-	.byte 32,93,32,32
-	.byte 32,94,32,32
-
-	// .text " K  "
-	// .text " K  "
-	// .text " K  "
-	// .text " K  "
+	.byte SP,T5,SP,SP
+	.byte SP,T5,SP,SP
+	.byte SP,T5,SP,SP
+	.byte SP,T5,SP,SP
 frame17:
-	.text "    "
-	.byte 89,90,90,91
-//			.text "YZZK"
-	.text "    "
-	.text "    "
+	.byte SP,SP,SP,SP
+	.byte T5,T5,T5,T5
+	.byte SP,SP,SP,SP
+	.byte SP,SP,SP,SP
 
-// block6, 1 frame
+// block6 = O (T6), 1 frame(s): the square never changes
 frame18:
-	.text "    "
-	.text " JJ "
-	.text " JJ "
-	.text "    "
+	.byte SP,SP,SP,SP
+	.byte SP,T6,T6,SP
+	.byte SP,T6,T6,SP
+	.byte SP,SP,SP,SP

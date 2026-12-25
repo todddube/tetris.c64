@@ -22,9 +22,10 @@
 // ROUTINES
 //   ResetScore    zero the score                               (clobbers A)
 //   AddScore      score += addition, in decimal mode           (clobbers A, flags)
-//   PrintScore    print 6 digits at row 4, column 24           (clobbers A, X, Y)
+//   PrintScore    print 6 digits at SCORE_X/SCORE_Y            (clobbers A, X, Y)
+//   PrintHiScore  print the best table score at TOP_X/TOP_Y      (clobbers A, X, Y)
 //   AddLineValue  addition = lineValue[linesMade-1]; AddScore (currentLevel+1) times
-//   PrintLevel    print the 3-digit level at row 8, column 26  (clobbers A, X, Y)
+//   PrintLevel    print the 3-digit level at LEVEL_X/LEVEL_Y   (clobbers A, X, Y)
 //
 // DATA / STATE
 //   score      3 bytes packed BCD, MSB first
@@ -81,7 +82,7 @@ AddScore:
 			rts
 
 //------------------------------------------------------------------
-// PrintScore - print the 6 score digits (leading zeros included) at row 4, column 24
+// PrintScore - print the 6 score digits (leading zeros included) at SCORE_X/SCORE_Y
 //   In:  score (MSB first)   Out: -   Clobbers: A, X, Y, flags
 //   Notes: PLOT with carry clear SETS the cursor (X = row, Y = column). The
 //          loop walks score+0..+2, splitting each byte into its two BCD
@@ -91,8 +92,8 @@ AddScore:
 PrintScore:
 			// set cursor position
 			clc 					// clear carry bit so we set cursor
-			ldx #4 					// row 4
-			ldy #24 				// column 24
+			ldx #SCORE_Y
+			ldy #SCORE_X
 			jsr PLOT 				// move cursor so we can use PRINT
 
 			ldx #0					// start with left most byte (MSB)
@@ -114,6 +115,41 @@ PrintScore:
 			inx 					// update counter
 			cpx #3
 			bne !loop- 				// continue
+			rts
+
+//------------------------------------------------------------------
+// PrintHiScore - print the best score of the hi-score table in the TOP-SCORE strip
+//   In:  hiscore_table_start (hi-scores.asm): entry 1, 3 BCD bytes MSB first
+//   Out: -   Clobbers: A, X, Y, flags
+//   Notes: same digit loop as PrintScore, reading the table instead of `score`. The
+//          table is kept best-first by INSERT_HISCORE_ENTRY, so entry 1 is the top
+//          score. Called once when a game starts: the table cannot change in play.
+//------------------------------------------------------------------
+PrintHiScore:
+			clc 					// set cursor
+			ldx #TOP_Y
+			ldy #TOP_X
+			jsr PLOT
+
+			ldx #0					// start with the most significant byte
+!loop:
+			lda hiscore_table_start,x
+			pha
+			lsr 					// high nibble
+			lsr
+			lsr
+			lsr
+			clc
+			adc #$30 				// screen code of the digit
+			jsr PRINT
+			pla
+			and #%00001111 			// low nibble
+			clc
+			adc #$30
+			jsr PRINT
+			inx
+			cpx #3
+			bne !loop-
 			rts
 
 //------------------------------------------------------------------
@@ -145,16 +181,16 @@ AddLineValue:
 
 
 //------------------------------------------------------------------
-// PrintLevel - print the 3-digit level at row 8, column 26
+// PrintLevel - print the 3-digit level at LEVEL_X/LEVEL_Y
 //   In:  gameLevel+0/+1 (packed BCD, LSB FIRST: the opposite of score)
 //   Out: -   Clobbers: A, X, Y, flags
 //   Notes: prints the low nibble of gameLevel+1 (hundreds), then the high and
 //          low nibble of gameLevel+0 (tens, ones). gameLevel is kept by play.asm.
 //------------------------------------------------------------------
 PrintLevel:
-			clc 					// position cursor at 26,8
-			ldx #8
-			ldy #26
+			clc 					// position cursor in the LEVEL box
+			ldx #LEVEL_Y
+			ldy #LEVEL_X
 			jsr PLOT
 
 			// do 1st byte.

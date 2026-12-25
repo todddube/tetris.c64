@@ -3,8 +3,8 @@
 // LINES.ASM - made-line detection, flash, removal and the LINES counter
 // KickAssembler v5.25 / Commodore 64 (6502)         (Tetris C64, original (c) WdW; see main.asm)
 //
-// Like blocks.asm, this works directly on screen RAM: the well is columns 12-21
-// (10 wide) x rows 0-19, and a cell is empty only if it holds $20. After a piece
+// Like blocks.asm, this works directly on screen RAM: the well is 10 wide x 20 high
+// from WELL_X/WELL_Y (tiles.asm; row numbers below are well rows 0-19), and a cell is empty only if it holds $20. After a piece
 // lands, CheckLines looks for rows with no $20 in them and copies them into a buffer.
 // For flashTime frames FlashLines then hides/shows those rows from the buffer, and
 // when the flash is over RemoveLines deletes the rows by shifting everything above
@@ -30,11 +30,11 @@
 // ROUTINES
 //   ResetLinesMade        linesTotal = 0 (new game)
 //   AddLinesTotal         linesTotal += linesMade, BCD (sed window)
-//   PrintTotalLinesMade   print the 3-digit total at row 12, col 26
+//   PrintTotalLinesMade   print the 3-digit total at LINES_X/LINES_Y
 //   CheckLines            find full rows (max 4), fill linesMade, lineRowNumbers, madeLinesData
 //   FlashLines            per-frame flash step (see FLOW)
 //   RemoveLines           delete every made row, top to bottom
-//   SetLinePointers       helper: screenPointer = row Y, screenPointer2 = row Y-1
+//   SetLinePointers       helper: screenPointer = well row Y, screenPointer2 = well row Y-1
 //   MoveLineData          helper: shift all rows above a made row down by one
 //
 // DATA / STATE   linesMade (0-4), linesTotal (2-byte BCD, LSB first, max 999 shown),
@@ -97,7 +97,7 @@ AddLinesTotal:
 
 
 //------------------------------------------------------------------
-// PrintTotalLinesMade - print linesTotal as 3 digits at screen row 12, column 26
+// PrintTotalLinesMade - print linesTotal as 3 digits at LINES_X/LINES_Y
 //   Clobbers: A, X, Y, flags.  Notes: PLOT with carry clear SETS the KERNAL cursor
 //   (X = row, Y = column); PRINT is CHROUT, which also colours the cell from the KERNAL
 //   text colour. Digits are '0'+n = $30+n (PETSCII and screen code agree for 0-9).
@@ -107,8 +107,8 @@ AddLinesTotal:
 PrintTotalLinesMade:
 
 			clc 					// position cursor
-			ldx #12
-			ldy #26
+			ldx #LINES_Y
+			ldy #LINES_X
 			jsr PLOT
 
 			// do 1st byte.
@@ -148,7 +148,7 @@ PrintTotalLinesMade:
 //        totalFlashDelay = flashTime if linesMade > 0, else untouched.
 //   Clobbers: A, X, Y, flags, screenPointer, currentRow.
 //   Notes: called by DoLogic when DropBlock returns 2, "before a new block is created".
-//          Scans rows 0 to 19 top to bottom, columns 12-21. A row is full if none of its
+//          Scans well rows 0 to 19 top to bottom, 10 columns. A row is full if none of its
 //          10 cells is $20. X is the buffer index into madeLinesData and keeps running
 //          across rows (it is only reset at the start). Stops early after the 4th line
 //          (the 4-line cap) without scanning the remaining rows.
@@ -161,8 +161,8 @@ CheckLines:
 
 			// point to the beginning of the first row
 
-			ldx #12 				// x position is set to 12
-			ldy #0 					// y position to 0
+			ldx #WELL_X 			// first well cell
+			ldy #WELL_Y
 			jsr SetScreenPointer 	// set screen memory pointer
 
 			ldx #$00 				// reset memory buffer pointer
@@ -254,8 +254,10 @@ updateLine:
 
 			ldy currentLineIndex 	// get the index if the line we are going to show/hide
 			lda lineRowNumbers,y 	// get row number of made line
+			clc
+			adc #WELL_Y 			// well row -> screen row
 			tay 					// set y register
-			ldx #12 				// set x position
+			ldx #WELL_X 			// set x position
 			jsr SetScreenPointer 	// set screenpointer to this position
 
 			pla 					// retrieve mem buffer index from
@@ -325,16 +327,20 @@ setPointers:
 
 //------------------------------------------------------------------
 // SetLinePointers - point the two screen pointers at a row and the row above it
-//   In:  Y = row R (1-19)   Out: screenPointer2 = (col 12, row R-1), screenPointer = (col 12, row R)
-//   Clobbers: A, X (set to 12), Y, flags.
+//   In:  Y = well row R (1-19)   Out: screenPointer2 = (WELL_X, screen row of R-1),
+//        screenPointer = (WELL_X, screen row of R)
+//   Clobbers: A, X (set to WELL_X), Y, flags.
 //------------------------------------------------------------------
 
 SetLinePointers:
-			ldx #12 					// set horizontal position
+			ldx #WELL_X 				// set horizontal position
 
 			// first, set pointer2 to one row above the
 			// the row number in .Y
-			dey 						// go up one row
+			tya 						// well row R ...
+			clc
+			adc #WELL_Y-1 				// ... as the screen row above it
+			tay
 			jsr SetScreenPointer 		// set screen pointer
 			lda screenPointer
 			sta screenPointer2 			// copy values to pointer2
@@ -390,8 +396,8 @@ MoveLineData:
 !skip:
 			// done moving data, clear the top row
 
-			ldx #12
-			ldy #0
+			ldx #WELL_X
+			ldy #WELL_Y
 			jsr SetScreenPointer 		// point to the top row
 
 			ldy #0 							// reset char counter

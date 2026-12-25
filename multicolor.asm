@@ -22,7 +22,7 @@
 // well directly.
 //
 // Imported by: main.asm (not assemblable on its own)
-// Depends on: tiles.asm (TILE0, TILECOUNT, MC_HILIGHT, MC_SHADOW), main.asm (charColor),
+// Depends on: tiles.asm (TILE0, TILECOUNT, FLOOR, WELL_*, PREVIEW_*, MC_*), main.asm (charColor),
 //             screens.asm (wellWidth, wellHeight), blocks.asm (SetScreenPointer, DownOneRow,
 //             screenPointer/screenPointer2). Labels are resolved by KickAssembler, so
 //             import order only matters for the consts used before their definition.
@@ -32,7 +32,7 @@
 //
 // ROUTINES
 //   SETUP_MULTICOLOR  set $d022/$d023, turn multicolor mode on   (clobbers: A)
-//   BuildColourTable  fill colourTable from charColor and tileColour   (clobbers: A, X)
+//   BuildColourTable  fill colourTable from charColor, colourClasses, tileColour (clobbers: A, X, Y)
 //   ColourAll         colour all 1000 cells from screen RAM        (clobbers: A, X, Y)
 //   ColourWell        colour the well and the next-piece preview   (clobbers: A, X, Y,
 //                     screenPointer/2, colourWidth/Rows)
@@ -61,10 +61,8 @@
 //   ColourWell: 200 + 16 cells at ~26 cycles + row steps, estimate 6500 cycles.
 //==================================================================
 
-// well position and the next-block preview, in screen cells (column, row)
-.const WELL_X = 12 			// well: columns 12-21, rows 0-19 (walls at 11 and 22)
-.const PREVIEW_X = 25 			// next-piece preview: 4x4 cells from column 25, row 15
-.const PREVIEW_Y = 15
+// well position and the next-block preview: WELL_X/WELL_Y, PREVIEW_X/PREVIEW_Y are in tiles.asm
+// (the layout constants), FLOOR and the colour class table are below.
 
 // ----------------------------------------------------------
 
@@ -85,13 +83,15 @@ SETUP_MULTICOLOR:
 // ----------------------------------------------------------
 
 //------------------------------------------------------------------
-// BuildColourTable - builds colourTable: every ordinary character gets the
-// text colour (charColor, 1-7 = hires), the tiles get their piece colour with
-// bit 3 set (8-15 = multicolor).
-//   In:  charColor, tileColour    Out: colourTable    Clobbers: A, X, flags
-//   Notes: the first loop fills all 256 entries (X wraps 255 -> 0 to end);
-//          the second overwrites entries TILE0..TILE0+6 counting down from X=6
-//          (bpl ends when X goes to $ff). Call again after charColor changes.
+// BuildColourTable - builds colourTable in three passes: every character gets the
+// text colour (charColor, 1-7 = hires); then the ranges of colourClasses (frames,
+// walls, backdrop, logo) overwrite theirs, in table order; last the piece tiles get
+// their colour with bit 3 set (8-15 = multicolor).
+//   In:  charColor, colourClasses, tileColour    Out: colourTable    Clobbers: A, X, Y, flags
+//   Notes: the first loop fills all 256 entries (X wraps 255 -> 0 to end); the
+//          bne !fill- also stops a range that would run past char $ff; the tile loop
+//          counts X down from 6 (bpl ends when X goes to $ff). Call again after
+//          charColor changes: only the unclassed characters follow it.
 //------------------------------------------------------------------
 BuildColourTable:
 	ldx #0
@@ -100,6 +100,27 @@ BuildColourTable:
 	sta colourTable,x
 	inx
 	bne !loop-
+	ldy #0 					// walk colourClasses: (first, last, colour) triples, $ff ends
+!class:
+	lda colourClasses,y 		// first char of the range
+	cmp #$ff
+	beq !tiles+
+	tax
+	lda colourClasses+1,y 		// last char of the range (cpx has no ,y mode)
+	sta classLast
+	lda colourClasses+2,y 		// its colour (hires, 0-7)
+!fill:
+	sta colourTable,x
+	cpx classLast 			// reached the last char of the range?
+	beq !next+
+	inx
+	bne !fill-
+!next:
+	iny
+	iny
+	iny
+	bne !class- 			// (the table is far shorter than 85 rows: always taken)
+!tiles:
 	ldx #TILECOUNT-1
 !loop:
 	lda tileColour,x
@@ -145,7 +166,7 @@ ColourAll:
 //------------------------------------------------------------------
 ColourWell:
 	ldx #WELL_X
-	ldy #0
+	ldy #WELL_Y
 	jsr SetScreenPointer
 	lda #wellWidth
 	sta colourWidth
@@ -193,10 +214,34 @@ ColourRegion:
 !done:
 	rts
 
+classLast:
+	.byte 0 			// last char of the colourClasses row being applied
 colourWidth:
 	.byte 0 			// cells per row for ColourRegion
 colourRows:
 	.byte 0 			// rows left (counted down by ColourRegion)
+
+// colour classes: (first char, last char, colour) per row; later rows overwrite earlier
+// ones. Every character not listed here (the font, digits, ...) takes charColor. Colours
+// must be 1-7 (hires): 8-15 would turn the cell multicolor. $ff ends the table.
+// tools/make_assets.py reads these rows to colour its previews: keep the layout.
+colourClasses:
+	.byte $24,$25,BLUE 		// backdrop dither of the menus
+	.byte $4b,$57,CYAN 		// panel boxes, value strips, side shade, brick wall ...
+	.byte $4b,$4b,BLUE 		// ... but the side shade is backdrop,
+	.byte $50,$50,BLUE 		// ... like the panel fill
+	.byte $4c,$4c,WHITE 		// well wall
+	.byte FLOOR,FLOOR,WHITE 	// well floor
+	.byte $60,$65,CYAN 		// title poster frame and logo box
+	.byte $66,$8f,YELLOW 		// the TETRIS logo
+	.byte $90,$95,CYAN 		// logo box bottom
+	.byte $96,$96,BLUE 		// sky
+	.byte $97,$b6,WHITE 		// moon, tower, rocket
+	.byte $b7,$be,CYAN 		// outer frame
+	.byte $c0,$da,CYAN 		// menu label boxes and tables
+	.byte $dd,$e4,CYAN 		// pause / game over box
+	.byte $e7,$e7,WHITE 		// (old floor char)
+	.byte $ff
 
 // body colour (pixel pair 11) per piece, indexed 0-6 like the tiles T0-T6; 1-7 only
 // (see header). BuildColourTable ORs in bit 3.

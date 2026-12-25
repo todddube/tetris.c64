@@ -110,6 +110,7 @@ StartPlayMode:
 	ldy #SCREEN_PLAY
 	jsr PRINT_SCREEN
 	jsr PrintLevel			// show the starting level (BCD digits)
+	jsr PrintHiScore 		// and the score to beat
 
     // set up player stats
     jsr ResetScore 			// reset player score...

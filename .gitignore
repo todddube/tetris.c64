@@ -16,3 +16,4 @@ bin/main_BuildLog.txt
 bin/testing_stuff_BuildLog.txt
 /bin
 .DS_Store
+__pycache__/

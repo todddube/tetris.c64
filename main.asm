@@ -3,8 +3,9 @@
 // KickAssembler v5.25 / Commodore 64 (6502)
 //
 // Original game (c) Wiebo de Wit 2015/16/17 (MIT, see README.md).
-// Multicolor block tiles, bug fixes, RUN/STOP exit and documentation by
-// Todd Dube. The "(c) WDW" credits in the game stay.
+// 2026 remaster by Todd Dube (RetroDubTRVA): full 40x25 screens, centred well, colour
+// classes, multicolor block tiles, bug fixes, RUN/STOP exit and documentation.
+// The "(c) WDW" credits in the game stay.
 //
 // Build:  python3 ~/.claude/skills/c64-toolchain/scripts/c64.py build main.asm
 //         (or: java -jar /Applications/KickAssembler/KickAss.jar main.asm -odir bin)
@@ -42,8 +43,10 @@
 //         controlled_input.asm  line editor used by name entry
 //         file_load.asm, file_save.asm   HISCORES file on device 8
 //         All of them are imported below; none assembles on its own.
-//         Data: tetris_*.raw/.bin (screens), tetris_chars2.raw (charset),
-//         audio.sid (music). CharPad/*.ctm is the editor source of the art.
+//         Data: charset.bin (2 KB charset incl. the piece tiles), screens.bin (all
+//         screens and overlays), audio.sid (music). The two .bin files are BUILT by
+//         tools/make_assets.py from assets/font.raw and the layouts in that script:
+//         run it after changing a layout or a tile; `--check` tells if they are stale.
 //
 //------------------------------------------------------------------
 // HOW THE GAME IS BUILT
@@ -70,15 +73,17 @@
 //------------------------------------------------------------------
 //   $0318-$0319  NMI vector -> NMI_RTI (RESTORE does nothing)
 //   $0347        NMI_RTI: one rti byte in the unused tape buffer
-//   $0400-$07e7  text screen = playfield; colour RAM $d800-$dbe7
+//   $0400-$07e7  text screen = playfield (full 40x25, well at WELL_X/WELL_Y); colour RAM $d800-$dbe7
 //   $0801        BASIC stub: SYS to START
 //   $1000-$1d26  audio.sid: the SID player and its music/sound effects
 //                (PSID, PAL tune, loaded at its own address)
-//   $3800-$3f3f  character set (232 chars: font, title art, frame tiles)
+//   $3800-$3f3f  character set part 1: font, title art, frame tiles (chars 0-231)
 //   $3f40-$3f77  the 7 multicolor piece tiles (chars 232-238, 8 bytes each)
-//   $3f78-$3fff  free (chars 239-255)
-//   $4000-$4a2c  screen data (raw screen codes, no colour data)
-//   $5000-$62xx  all code and variables (.pc = $5000)
+//   $3f78-$3f7f  FLOOR brick (char 239);  $3f80-$3fff free (chars 240-255)
+//                (all of $3800-$3fff is one file, charset.bin)
+//   $5000-$63xx  all code and variables (.pc = $5000; must end below SCREENS)
+//   $6400-$79ff  screens.bin: 5 screens x $400, then the 2 well overlays x $100
+//                (raw screen codes, no colour data)
 //
 // ZERO PAGE
 //   $cb          KERNAL: matrix code of the key held (input.asm)
@@ -442,60 +447,37 @@ pauseFlag:
 // ------------------------------------------
 // DATA PLACEMENT. These blocks are outside the code segment on purpose.
 //
-// import the game screen data files
-// it is pure data, so no need to skip meta data
-// from char pad while importing.
-// Full screens (playscreen, titleScreenData, keysScreenData,
-// creditsScreenData, selectScreenData) are 21 x 21 = 441 bytes of screen
-// codes, row by row, drawn at column 10 by PRINT_SCREEN. gameoverText and
-// pauseText are 10 x 20 = 200 bytes, drawn over the well at column 12 by
-// PRINT_WELLDATA. None contains a code >= 232.
+// The code must end below the screen data. (Everything the imported files define,
+// variables included, is inside maincode, so * here is the end of it all.)
+.errorif * > SCREENS, "code runs into the screen data: move SCREENS (tiles.asm, make_assets.py)"
 
-.pc = $4000 "screen data"
+// Screen data: pure screen codes, no CharPad header to skip, built by tools/make_assets.py.
+// Five full screens of 40 x 25 = 1000 bytes, each in a page-aligned 1024-byte slot (so
+// PRINT_SCREEN copies whole pages), then the pause and game over overlays of 10 x 20 =
+// 200 bytes in 256-byte slots (drawn over the well by PRINT_WELLDATA). The order is the
+// SCREEN_x / WELL_x numbering in screens.asm. No code >= 232 appears except where the
+// layouts place a piece tile on purpose.
+.pc = SCREENS "screens"
+.label titleScreenData = SCREENS
+.label creditsScreenData = SCREENS + $400
+.label keysScreenData = SCREENS + $800
+.label selectScreenData = SCREENS + $c00
+.label playscreen = SCREENS + $1000
+.label pauseText = SCREENS + $1400
+.label gameoverText = SCREENS + $1500
+.import binary "screens.bin"
+.assert "screens.bin is 5 x 1 KB screens + 2 x 256 B overlays", *, SCREENS + $1600
 
-playscreen:
-.import binary "tetris_playscreen.raw"
-
-gameoverText:
-.import binary "tetris_gameover.raw"
-
-pauseText:
-.import binary "tetris_paused.raw"
-
-titleScreenData:
-.import binary "tetris_titlescreen.bin"
-
-keysScreenData:
-.import binary "tetris_keys.raw"
-
-creditsScreenData:
-.import binary "tetris_credits.bin"
-
-selectScreenData:
-.import binary "tetris_select_and_high.raw"
-
-// character set: 232 chars = 1856 bytes, $3800-$3f3f. VIC bank 0 sees RAM
-// here ($3800 is not an area where the VIC reads the character ROM).
+// Character set: all 256 chars = 2048 bytes, $3800-$3fff. VIC bank 0 sees RAM here ($3800
+// is not an area where the VIC reads the character ROM). Chars 0-231 are the original font,
+// title art and frame tiles; 232-238 the multicolor piece tiles (pixel pairs: 01 highlight
+// $d022, 10 shadow $d023, 11 body = the cell's colour RAM, 00 background; one shape for
+// all pieces, colour RAM picks the body); 239 the floor brick; 240-255 free.
 .pc = $3800 "character set"
-.import binary "tetris_chars2.raw"
-
-// multicolor block tile, one shape for all pieces (colour RAM picks the body).
-// pairs: 01 highlight ($d022), 10 shadow ($d023), 11 body (colour RAM), 00 bg.
-// chars 232-238, right after the font. Bitmap, 4 pixels (2 bits each) wide:
-//   row 0:    hi hi hi sh      %01010110
-//   rows 1-6: hi bd bd sh      %01111110
-//   row 7:    sh sh sh sh      %10101010
-// The assert makes the build fail if the font ever grows into the tiles.
-.pc = $3f40 "multicolor tiles"
-.assert "charset ends where the tiles start", $3800 + 232*8, $3f40
-.for (var i = 0; i < TILECOUNT; i++) {
-	.byte %01010110
-	.fill 6, %01111110
-	.byte %10101010
-}
+.import binary "charset.bin"
+.assert "charset.bin is the full 2048-byte set", *, $4000
 
 // fill memory with music data: the SID player and tune, at the address it was
 // assembled for. music.location = $1000, music.size bytes (to $1d26).
 .pc = music.location "Music"
 .fill music.size, music.getData(i)
-

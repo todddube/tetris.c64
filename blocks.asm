@@ -51,13 +51,13 @@
 //   BlockLeft/Right/Down, BlockRotateCW/CCW   player actions (erase, try, revert, print)
 //
 // DATA / STATE   blockXposition/blockYposition (screen col/row of the 4x4
-//   box's top-left cell; the player piece spawns at col 15, row 0),
+//   box's top-left cell; the player piece spawns at SPAWN_X, SPAWN_Y),
 //   currentBlockID, nextBlockID (0-6), currentFrame, firstFrame, lastFrame
 //   (0-18), fallDelay (frames per row for this level), fallDelayTimer
 //   (counts down to the next drop).
 // MEMORY / ZERO PAGE
-//   Screen RAM $0400-$07e7 (well = cols 12-21, rows 0-19; next-piece preview
-//   box at col 25, row 15). Zero page $fb/$fc = screenPointer and $fd/$fe =
+//   Screen RAM $0400-$07e7 (well = WELL_X.., WELL_Y.. 10x20, see tiles.asm; the
+//   next-piece preview at PREVIEW_X/PREVIEW_Y). Zero page $fb/$fc = screenPointer and $fd/$fe =
 //   screenPointer2 (lines.asm MoveLineData and multicolor.asm use the
 //   second one). The SID player also uses $fb-$fe, so irq1 in sound.asm saves
 //   and restores them around music.play; do not add other users of $fb-$fe.
@@ -388,12 +388,12 @@ DropBlock:
 
 //------------------------------------------------------------------
 // NewBlock - turn the queued piece into the player piece and queue/draw the next one
-//   In:  nextBlockID = the piece already shown in the preview box (col 25, row 15)
-//   Out: A = 0 the new piece fits at col 15, row 0 and is drawn;
+//   In:  nextBlockID = the piece already shown in the preview box (PREVIEW_X/Y)
+//   Out: A = 0 the new piece fits at SPAWN_X/SPAWN_Y and is drawn;
 //        A = 1 it does not fit (stack reached the top: game over). It is still drawn.
 //   Clobbers: A, X, Y, flags, screenPointer, current* and block position variables
 //   Notes: order matters: the old preview is erased using the OLD nextBlockID's frames
-//          (SelectBlock+EraseBlock at 25,15), then GetRandom picks the new nextBlockID and
+//          (SelectBlock+EraseBlock at PREVIEW_X/Y), then GetRandom picks the new nextBlockID and
 //          the new preview is drawn; only then is the saved id (kept on the stack) made the
 //          player piece. fallDelayTimer is reloaded so the new piece gets a full delay.
 //   Callers: StartPlayMode, DoLogic, UpdateLineFlash (all test the result with beq/bne).
@@ -406,8 +406,8 @@ NewBlock:
 	// nextBlockID was printed as the next block.
 	// set location to remove from screen
 
-	ldx #25 				// erase block from 25,15
-	ldy #15
+	ldx #PREVIEW_X 			// erase block from the preview box
+	ldy #PREVIEW_Y
 	stx blockXposition 		// save the position
 	sty blockYposition
 	jsr SetScreenPointer
@@ -426,7 +426,7 @@ NewBlock:
 	sta nextBlockID 		// save next block id
 	// (this call is redundant: X/Y are garbage after GetRandom and PrintBlock sets the
 	// pointer itself from blockXposition/blockYposition. Harmless, kept as is.)
-	jsr SetScreenPointer 	// restore screenpointer to 25,15
+	jsr SetScreenPointer 	// restore screenpointer to the preview box
 							// as set previously
 	lda nextBlockID
 	jsr SelectBlock
@@ -434,8 +434,8 @@ NewBlock:
 
 	// done.
 	// create the new player block
-	ldx #15 				// put new block on 15,0
-	ldy #00
+	ldx #SPAWN_X 			// put new block at the top of the well
+	ldy #SPAWN_Y
 	stx blockXposition 		// save the position
 	sty blockYposition
 	jsr SetScreenPointer

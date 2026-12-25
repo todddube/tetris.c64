@@ -27,7 +27,7 @@
 //   linesLeft     row to draw next, counts 19 down to 0; the step ends when it goes negative
 //
 // MEMORY  draws through the KERNAL (PLOT + CHROUT), so the cursor's colour (charColor)
-//   is used; the well is columns 12-21, rows 0-19. The pieces' colour RAM follows the
+//   is used; the well is the 10x20 cells at WELL_X/WELL_Y. The pieces' colour RAM follows the
 //   screen characters (ColourWell is NOT run in this mode, so the filled rows take
 //   whatever colour RAM already holds; unverified how it looks).
 // TIMING  one row per frame: 20 frames for the fill, 20 for the clear (about 0.7 s each at
@@ -126,15 +126,18 @@ UpdateGameOverMode:
 // ----------------------------------------------------
 
 //------------------------------------------------------------------
-// DrawLine - print 10 copies of drawCharacter on well row linesLeft (columns 12-21)
+// DrawLine - print 10 copies of drawCharacter on well row linesLeft (0-19, from WELL_Y)
 //   In:  linesLeft (row 0-19), drawCharacter   Out: -   Clobbers: A, X, Y, carry
 //   Notes: PLOT takes row in X and column in Y; carry clear = set position. CHROUT keeps
 //          Y, so Y is the 10-character loop counter.
 //------------------------------------------------------------------
 DrawLine:
+	lda linesLeft
 	clc
-	ldy #12
-	ldx linesLeft
+	adc #WELL_Y 			// well row -> screen row
+	tax
+	ldy #WELL_X
+	clc 					// carry clear = set the cursor
 	jsr PLOT
 
 	lda drawCharacter

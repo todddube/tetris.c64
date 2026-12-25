@@ -2,19 +2,19 @@
 // SCREENS - drawing whole screens and well overlays, clearing, saving the well
 // KickAssembler v5.25 / Commodore 64 (6502)         (Tetris C64, original (c) WdW; see main.asm)
 //
-// Every screen of the game (title, credits, keys, level select / hi-scores,
-// play field) is a block of RAW SCREEN CODES stored in the "screen data"
-// segment at $4000 (main.asm). Two block sizes exist:
-//   full screen  21 x 21 = 441 bytes, one byte per cell, row after row, NO
-//                row padding. Copied to screen RAM at column 10, row 0
-//                ($040a), so it occupies columns 10-30, rows 0-20.
-//   well overlay 10 x 20 = 200 bytes (pause / game over text). Copied to
-//                column 12, row 0 ($040c), exactly on top of the well
-//                (columns 12-21, rows 0-19).
+// Every screen of the game (title, credits, keys, level select / hi-scores, play
+// field) is a block of RAW SCREEN CODES in screens.bin, loaded at SCREENS (main.asm,
+// tiles.asm). tools/make_assets.py draws them; it is the source, not the .bin.
+//   full screen  40 x 25 = 1000 bytes, one byte per cell, row after row, in a 1024-byte
+//                slot that starts on a page boundary: slot k is at SCREENS + k*$400, so
+//                the whole screen is four page copies and only high bytes are tabled.
+//                Copied to screen RAM $0400 as it is (the last 24 bytes of a slot are
+//                zero and land on $07e8-$07ff: the unused sprite pointers).
+//   well overlay 10 x 20 = 200 bytes (pause / game over text) in a 256-byte slot after
+//                the screens. Copied onto the well at WELL_ADDR.
 // The files hold ONLY screen codes: no CharPad header, no colour data, no
-// width/height bytes (the sizes are the constants below). Colour RAM is
-// derived from the characters afterwards: both print routines end by
-// jumping to ColourAll (multicolor.asm), which looks every cell up in
+// width/height bytes. Colour RAM is derived from the characters afterwards: both print
+// routines end by jumping to ColourAll (multicolor.asm), which looks every cell up in
 // colourTable. Never store colour in the data files.
 //
 // Also here: ClearScreen / SET_CHAR_COLOR (blank the 40x25 screen, apply the
@@ -30,7 +30,7 @@
 //   gameover.asm, main.asm (start-up, F5 text colour)
 //
 // ROUTINES
-//   PRINT_SCREEN      copy a 21x21 screen to column 10      (in: Y = SCREEN_x)
+//   PRINT_SCREEN      copy a 40x25 screen to screen RAM      (in: Y = SCREEN_x)
 //   PRINT_WELLDATA    copy a 10x20 overlay onto the well    (in: Y = WELL_x)
 //   ClearScreen       fill $0400-$07e7 with spaces, set border/background
 //   SET_CHAR_COLOR    rebuild colourTable, recolour, send the colour code
@@ -38,37 +38,34 @@
 //   RestorePlayArea   copy playAreaBuffer back to the well
 //
 // DATA / STATE
-//   screenDataLow/High  address table indexed by SCREEN_x
+//   screenDataHigh      page address table indexed by SCREEN_x (slots are page aligned)
 //   wellDataLow/High    address table indexed by WELL_x
 //   dataWidth/dataHeight  copy-loop counters (loaded from the constants)
 //   playAreaErase       1 = SavePlayArea also blanks the well (play.asm only sets it to 1)
-//   playAreaBuffer      200 bytes, row after row, 10 per row
+//   playAreaBuffer      200 bytes, row after row, 10 per row (WELL_WIDTH x WELL_HEIGHT)
 //   chrColorCodes       PETSCII colour code for each of the 16 colours
 //
 // MEMORY / ZERO PAGE
 //   $0400-$07ff  screen RAM = the playfield (see CLAUDE.md); written directly
 //   $fb/$fc      screenPointer, used by Save/RestorePlayArea (via SetScreenPointer, DownOneRow)
+//   $07e8-$07ff  overwritten with zeros by PRINT_SCREEN (the sprite pointers; the game uses no sprites)
 //   $d020/$d021  border / background, set by ClearScreen
 //
 // INVARIANTS
-//   - Data layout must match the constants: 441-byte files for 21x21, 200 for 10x20.
+//   - Data layout must match tools/make_assets.py: 1024-byte page-aligned screen slots, 200-byte overlays.
 //   - The PRINT_* routines patch their own operands, so this code must stay in RAM.
 //   - Y (the index) is clobbered; both PRINT_* routines return through ColourAll's rts.
 //   - $20 is "empty": the well buffer round-trips raw screen codes, so line state survives a pause.
 //
 // TIMING (NTSC 17095 cycles/frame; estimates)
-//   PRINT_SCREEN   about 11k cycles of copying + ColourAll (about 14k) = roughly 1.5 frames
+//   PRINT_SCREEN   about 10.5k cycles of copying + ColourAll (about 14k) = roughly 1.5 frames
 //   PRINT_WELLDATA about 5.3k + ColourAll = roughly 1.1 frames
 //   SavePlayArea   about 7k (with erase), RestorePlayArea about 4.6k
 //==================================================================
 
-// well dimensions
-.const wellWidth = 10 			// columns of the well (screen columns 12-21)
-.const wellHeight = 20 			// rows of the well (screen rows 0-19)
-
-// screen dimensions
-.const screenWidth = 21 		// columns
-.const screenHeight = 21		// rows
+// the well is WELL_WIDTH x WELL_HEIGHT at WELL_X/WELL_Y (tiles.asm)
+.const wellWidth = WELL_WIDTH
+.const wellHeight = WELL_HEIGHT
 
 // screen id: index into screenDataLow/High (pass in Y to PRINT_SCREEN)
 .const SCREEN_TITLE = 0
@@ -83,69 +80,52 @@
 .const WELL_TEMP = 2 			// no table entry and no user found: unused
 
 //------------------------------------------------------------------
-// PRINT_SCREEN - copy one 21x21 screen of screen codes to screen RAM at column 10
+// PRINT_SCREEN - copy one 40x25 screen of screen codes to screen RAM, then colour it
 //   In:  Y = SCREEN_x index          Out: -   (returns through ColourAll's rts)
-//   Clobbers: A, X, Y, flags, dataWidth, dataHeight
-//   Notes: SELF-MODIFYING. The operands of "lda $ffff,x" (readScreen+1/+2)
-//          and "sta $ffff,y" (writeScreen+1/+2) are patched: read = the
-//          screen's data address, write = $040a. X is the read index and
-//          runs straight through the 441 bytes (a wrap to 0 bumps the high
-//          byte of the read address); Y is the column inside the current
-//          row. After 21 bytes the write address moves down 40 (one screen
-//          row, 16-bit add with page carry) and Y restarts. The patched
-//          operands are reset on every call, so repeated calls are fine.
+//   Clobbers: A, X, Y, flags
+//   Notes: SELF-MODIFYING. The high bytes of the four "lda $ff00,x" operands are
+//          patched to the four pages of the screen's slot (screenDataHigh, +1, +2, +3);
+//          the low bytes are 0 because the slots are page aligned. One pass of X over
+//          0-255 copies a page from each. The fourth page is only 232 bytes of screen:
+//          the 24 bytes after it come from the slot's zero padding and land on the
+//          unused sprite pointers. The patched operands are rewritten on every call.
 //          Ends with "jmp ColourAll" so colour RAM matches the new chars.
 //------------------------------------------------------------------
 PRINT_SCREEN:
-	// get source address and patch it into the lda below (self-modifying)
-	lda screenDataLow,y
-	sta readScreen+1
-	lda screenDataHigh,y
-	sta readScreen+2
-	// reset screen address: $040a = row 0, column 10
-	lda #10
-	sta writeScreen+1
-	lda #04
-	sta writeScreen+2
-	// set the data counters
-	lda #screenWidth
-	sta dataWidth
-	lda #screenHeight
-	sta dataHeight
-
-	ldx #0 					// reset read index
-	ldy #0 					// reset write index
-readScreen:
-	lda $ffff,x 			// get data ($ffff is a placeholder: operand patched above)
-writeScreen:
-	sta $ffff,y 			// store at destination (operand patched, moves a row at a time)
-	inx 					// update read counter
-	bne !skip+ 				// roll over?
-	inc readScreen+2  		// yes. go to next memory page (source is not page aligned)
-!skip:
-	iny 					// update row counter
-	cpy dataWidth			// this row done?
-	bne readScreen 	 			// no, continue
-	ldy #$00 				// reset the row counter
-	lda writeScreen+1 			// get lo byte of current screen position
+	lda screenDataHigh,y 		// first page of the slot
+	sta readScreen0+2
 	clc
-	adc #40 				// add 40 to that, goto next row (screen is 40 wide; the data is 21)
-	bcc !skip+ 				// overflow?
-	inc writeScreen+2  			// then go to next memory page
-!skip:
-	sta writeScreen+1 			// store lo byte
+	adc #1
+	sta readScreen1+2
+	adc #1
+	sta readScreen2+2
+	adc #1
+	sta readScreen3+2
 
-	dec dataHeight 			// update counter
-	bne readScreen 				// not all rows done yet
-	jmp ColourAll 				// colour RAM follows the new characters (tail call: ColourAll's rts returns to our caller)
+	ldx #0
+readScreen0:
+	lda $ff00,x 			// operand patched above (page; low byte 0)
+	sta $0400,x
+readScreen1:
+	lda $ff00,x
+	sta $0500,x
+readScreen2:
+	lda $ff00,x
+	sta $0600,x
+readScreen3:
+	lda $ff00,x
+	sta $0700,x
+	inx
+	bne readScreen0
+	jmp ColourAll 			// colour RAM follows the new characters (tail call: ColourAll's rts returns to our caller)
 
 //------------------------------------------------------------------
 // PRINT_WELLDATA - copy a 10x20 overlay (pause / game over text) onto the well
 //   In:  Y = WELL_x index            Out: -   (returns through ColourAll's rts)
 //   Clobbers: A, X, Y, flags, dataWidth, dataHeight
-//   Notes: same self-modifying loop as PRINT_SCREEN (operands of wellRead and
-//          wellWrite are patched) but the destination is $040c (row 0,
-//          column 12), 10 bytes per row, 20 rows, 200 bytes in all. The overlay
+//   Notes: self-modifying row copy (operands of wellRead and wellWrite are
+//          patched): the destination is WELL_ADDR (the well's top-left cell),
+//          10 bytes per row, 20 rows, 200 bytes in all. The overlay
 //          replaces whatever is in the well; use SavePlayArea first if the
 //          well must come back (pause does, game over does not).
 //          Ends with "jmp ColourAll", like PRINT_SCREEN.
@@ -156,10 +136,10 @@ PRINT_WELLDATA:
 	sta wellRead+1
 	lda wellDataHigh,y
 	sta wellRead+2
-	// reset screen address: $040c = row 0, column 12 (first well column)
-	lda #12
+	// reset screen address: the well's top-left cell
+	lda #<WELL_ADDR
 	sta wellWrite+1
-	lda #04
+	lda #>WELL_ADDR
 	sta wellWrite+2
 	// set the data counters
 	lda #wellWidth
@@ -202,7 +182,8 @@ wellWrite:
 //   In:  screenColor (main.asm) = colour for $d020 and $d021
 //   Out: -     Clobbers: A, X, Y, flags (via SET_CHAR_COLOR / ColourAll)
 //   Notes: writes $20 to all four pages $0400-$07ff, so it also wipes the
-//          sprite pointers at $07f8 (the game uses no sprites). Colour RAM is
+//          sprite pointers at $07f8 (the game uses no sprites). PRINT_SCREEN clears
+//          them to zero instead. Colour RAM is
 //          then rebuilt from the (now blank) screen by SET_CHAR_COLOR.
 //          About 7.4k cycles for the fill + SET_CHAR_COLOR (estimate).
 //------------------------------------------------------------------
@@ -249,8 +230,8 @@ SET_CHAR_COLOR:
 //   In:  playAreaErase = 1 to blank the well while saving, 0 to just copy
 //   Out: playAreaBuffer filled, row after row, 10 bytes per row (200 total)
 //   Clobbers: A, X, Y, flags, screenPointer ($fb/$fc), currentRow (lines.asm)
-//   Notes: reads raw screen codes straight from screen RAM, columns 12-21 of
-//          rows 0-19. Only screen RAM is touched: colour RAM is derived from
+//   Notes: reads raw screen codes straight from screen RAM, the 10x20 cells at
+//          WELL_X/WELL_Y. Only screen RAM is touched: colour RAM is derived from
 //          the characters (ColourWell, once a frame in play mode), so blanking
 //          the well here is enough and no colour is saved.
 //          About 7k cycles with erase (estimate).
@@ -258,8 +239,8 @@ SET_CHAR_COLOR:
 SavePlayArea:
 	// point to the beginning of the first row
 
-	ldx #12 				// x position is set to 12
-	ldy #0 					// y position to 0
+	ldx #WELL_X 			// first well cell
+	ldy #WELL_Y
 	jsr SetScreenPointer 	// set screen memory pointer
 
 	ldx #$00				// reset buffer pointer
@@ -297,8 +278,8 @@ SavePlayArea:
 //          ColourWell recolours the cells. About 4.6k cycles (estimate).
 //------------------------------------------------------------------
 RestorePlayArea:
-	ldx #12
-	ldy #0
+	ldx #WELL_X
+	ldy #WELL_Y
 	jsr SetScreenPointer
 
 	ldx #$00 				// reset buffer counter
@@ -325,10 +306,7 @@ RestorePlayArea:
 // ------------------------------------------------
 
 // screens mapped to their memory positions (index = SCREEN_x; the labels are
-// in the "screen data" segment at $4000, main.asm)
-screenDataLow:
-	.byte <titleScreenData, <creditsScreenData, <keysScreenData
-	.byte <selectScreenData, <playscreen
+// in the "screens" segment at SCREENS, main.asm). Only the page is stored: slots are page aligned.
 screenDataHigh:
 	.byte >titleScreenData, >creditsScreenData, >keysScreenData
 	.byte >selectScreenData, >playscreen
@@ -339,29 +317,11 @@ wellDataLow:
 wellDataHigh:
 	.byte >pauseText, >gameoverText
 
-// dataSourceHi/Lo and dataDestinationHi/Lo are not referenced anywhere (the
-// copy loops patch their own operands instead). Kept as they were.
-// where is the screen data coming from?
-dataSourceHi:
-			.byte 0
-dataSourceLo:
-			.byte 0
-
-// what is the data size?
-// also used as counters! (PRINT_SCREEN / PRINT_WELLDATA load them from
-// screenWidth/Height or wellWidth/Height and count them down)
+// loop counters of PRINT_WELLDATA (loaded from wellWidth / wellHeight, counted down)
 dataWidth:
 			.byte 0
 dataHeight:
 			.byte 0
-
-// where does it need to go?
-// this is a screen memory location
-dataDestinationHi:
-			.byte 0
-dataDestinationLo:
-			.byte 0
-
 
 // -----------------------------------------------
 

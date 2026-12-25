@@ -3,7 +3,8 @@
 Guidance for Claude Code in this directory: **Tetris for the C64**, 6502 assembly
 (KickAssembler), originally by **Wiebo de Wit** (MIT, see `README.md`; his "(c) WdW"
 credits in the game stay). Reworked here by Todd Dube: cleanups, multicolor block tiles,
-bug fixes from a full review.
+bug fixes from a full review, then a 2026 remaster: every screen fills the full 40x25, the
+well is centred, colour classes, generated assets.
 
 This directory is its own git repo (branch `master`) inside the `C64-Projects` tree. The
 repo-wide C64 tooling and conventions in `../../CLAUDE.md` apply: `c64-agent-kit` skills,
@@ -23,6 +24,11 @@ python3 $C64PY peek bin/tetris64.prg --seconds 3 --mem 5082 5083   # plain hex, 
 - The output name comes from `.segmentdef Tetris [outPrg="tetris64.prg"]` at the top of
   `main.asm`. Do not rename `main.asm`: the build, `/build` and the old pipeline look for it.
 - `bin/` is git-ignored (`.gitignore`), so `tetris64.prg` is a build product, not committed.
+- **Assets:** `charset.bin` and `screens.bin` are BUILT by `python3 tools/make_assets.py`
+  (from `assets/font.raw` + the layouts in that script; also writes `assets/preview/*.png`).
+  Edit the script, rerun it, rebuild. `--check` exits 1 if the .bin files are stale. Never
+  hand-edit the .bin files. The layout constants (WELL_X ...) exist twice, in `tiles.asm` and
+  at the top of the script: change both.
 - **Test build:** `python3 $C64PY build main.asm --odir <dir> -- -define AUTOPLAY` compiles in
   `AutoPlay` (end of the data section of `main.asm`): after about 200 frames it feeds a fixed
   key script (RETURN, RETURN, then moves and drops) so the game can be driven headless. Use
@@ -39,10 +45,9 @@ python3 $C64PY peek bin/tetris64.prg --seconds 3 --mem 5082 5083   # plain hex, 
 |---|---|
 | `$0801` | BASIC stub (`BasicUpstart2(START)`) |
 | `$1000-$1d26` | SID music + sound effects (`audio.sid`, PSID, **PAL tune**, `LoadSid`) |
-| `$3800-$3f3f` | charset: `tetris_chars2.raw`, 232 chars (font, title art, frame tiles) |
-| `$3f40-$3f77` | the 7 multicolor piece tiles (chars 232-238) |
-| `$4000-$4a2c` | screen data (`.raw`/`.bin`, raw screen codes, no CharPad header) |
-| `$5000-$62xx` | all code and variables (`.pc = $5000`) |
+| `$3800-$3fff` | `charset.bin` (2 KB): chars 0-231 font, title art, frame tiles; 232-238 piece tiles; 239 `FLOOR`; 240-255 free |
+| `$6400-$79ff` | `screens.bin`: 5 full 40x25 screens in 1 KB page-aligned slots, then the pause and game over overlays (10x20, 256-byte slots). Raw screen codes |
+| `$5000-$63xx` | all code and variables (`.pc = $5000`; `.errorif` fails the build if it reaches `SCREENS`) |
 | `$0400` | text screen, **also the playfield** |
 
 VIC bank 0, KERNAL and BASIC stay in (the game uses KERNAL `PLOT`, `CHROUT`, `GETIN`,
@@ -65,11 +70,12 @@ start pointer (`startsave`, only while saving). **The SID player uses `$fc/$fd` 
 | `controlled_input.asm`, `entername.asm` | high-score name entry |
 | `hi-scores.asm`, `scores.asm` | 3-entry table (3-byte BCD score + 7-char name), score/level/lines |
 | `file_save.asm`, `file_load.asm` | `HISCORES` on device 8 |
-| `screens.asm` | `PRINT_SCREEN` (21x21 at column 10), `PRINT_WELLDATA` (10x20 at column 12), `ClearScreen`, `SET_CHAR_COLOR`, save/restore of the well |
+| `screens.asm` | `PRINT_SCREEN` (4-page copy of a 40x25 slot), `PRINT_WELLDATA` (10x20 at `WELL_ADDR`), `ClearScreen`, `SET_CHAR_COLOR`, save/restore of the well |
 | `attract.asm`, `levelselect.asm`, `gameover.asm` | the other modes |
 | `sound.asm` | raster IRQ at line `$80`, `playsound`, `DetectVideo` |
 | `random.asm` | 16-bit LFSR, `GetRandom` = 0-6 |
-| `CharPad/*.ctm` | CharPad source of the screens and charset (hires; not used by the build) |
+| `tools/make_assets.py` | generates `charset.bin`, `screens.bin` and the previews; the SOURCE of every layout. Pillow only for the previews |
+| `assets/font.raw` | the original 232-char font (input of the generator) |
 
 Modes: `MODE_ATTRACT` (title, credits, keys, hi-scores in a cycle of 4 screens x 254
 frames) -> `MODE_SELECTLEVEL` -> `MODE_PLAY` -> `MODE_GAMEOVER` -> `MODE_ENTERNAME` -> back
@@ -78,8 +84,9 @@ F3 background, F5 text colour; joystick 2 up/fire rotate, down drops.
 
 ## How it works
 
-- **The screen is the playfield.** There is no board array. The well is columns 12-21 x rows
-  0-19 of screen RAM, walls at 11 and 22, floor on row 20. `$20` is empty, anything else is a
+- **The screen is the playfield.** There is no board array. The well is columns 15-24 x rows
+  2-21 of screen RAM (`WELL_X`/`WELL_Y` in `tiles.asm`; all well code uses them), walls at
+  14 and 25, floor on row 22. `$20` is empty, anything else is a
   locked cell. Collision, line detection and line removal all read and write screen RAM
   through `(screenPointer),y`. Keep it that way; a second board would have to be synced.
 - **Pieces** are 19 frames of 16 bytes (4x4, `SP` = empty). `blockFrameStart/End` give each of
@@ -96,8 +103,17 @@ F3 background, F5 text colour; joystick 2 up/fire rotate, down drops.
   drawn, `ColourWell` (well + next-piece preview) once per frame in play mode. Line clears,
   pause and the save/restore of the well therefore never touch colour RAM themselves.
   Do not write colour RAM directly for anything in the well.
-- **Charset limit.** Chars 232-255 are free ($3f40-$3fff). The screen data uses none of
-  them (checked). New multicolor tiles go there.
+- **Charset limit.** Chars 240-255 are free ($3f80-$3fff). 232-238 are the piece tiles, 239
+  `FLOOR`. Screens place tiles only on purpose (banner, margin pieces, mosaic).
+- **Colour classes.** `colourClasses` in `multicolor.asm` gives char ranges their own hires
+  colour (frames cyan, walls white, dither blue, logo yellow); everything unlisted takes
+  `charColor` (F5). Rows apply in order, later wins; colours 1-7 only. The generator reads the
+  table to colour its previews.
+- **Layout.** Screens are 40x25. Menu screens keep the original 19-wide windows at columns
+  11-29 (rows 1-17), so the hi-score table (14,14), level digits, name-entry cell and the two
+  message lines keep their coordinates; the generator adds the frame, the margin pieces and a
+  footer. Play screen: symmetric panels (left: TOP-SCORE, LEVEL, LINES; right: SCORE, NEXT,
+  keys); the printed digit positions are the `*_X/*_Y` constants in `tiles.asm`.
 - **Music.** One raster IRQ at line `$80` calls `music.play` and chains to `$ea31`
   (keyboard scan). Sound effects are sub-tunes of the same SID (`playsound(A)` ->
   `music.init` + `music.play` inside `php/sei/plp`). The tune is PAL (50 Hz): `DetectVideo`
@@ -106,6 +122,14 @@ F3 background, F5 text colour; joystick 2 up/fire rotate, down drops.
 - **Frame loop.** Waits for raster line 251 (bottom border, so screen writes are unseen),
   reads input, runs one mode update. A mode update that runs long (`ColourAll`, `PRINT_SCREEN`)
   simply spans into the next frame.
+
+## 2026 remaster (this session's work)
+
+Full-screen 40x25 layouts, centred well (was column 12, row 0), generated assets
+(replacing 7 screen files, the charset raw and the CharPad sources, all in git history),
+colour classes, floor brick char, TOP-SCORE display (`PrintHiScore`), page-aligned screens.
+Tested in VICE NTSC and PAL: title, attract cycle, play, a forced line clear (row offset
+and shifting), pause overlay, name entry, RUN/STOP exit. Not hardware-tested.
 
 ## Review status
 
